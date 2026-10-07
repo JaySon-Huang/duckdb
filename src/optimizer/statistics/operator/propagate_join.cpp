@@ -162,6 +162,20 @@ void StatisticsPropagator::PropagateStatistics(LogicalComparisonJoin &join, uniq
 					return;
 				}
 				break;
+			case FilterPropagateResult::FILTER_ALWAYS_TRUE:
+				if (join.conditions.size() > 1) {
+					// there are multiple conditions: erase this always-true condition
+					join.conditions.erase_at(i);
+					i--;
+					removed_expressions = true;
+					continue;
+				}
+				// this is the only condition and it is always true: all conditions are true
+				if (HandleJoinAlwaysMatches(join, node_ptr)) {
+					removed_expressions = true;
+					return;
+				}
+				break;
 			default:
 				break;
 			}
