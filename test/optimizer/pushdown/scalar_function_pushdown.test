@@ -472,11 +472,12 @@ FROM '{TEST_DIR}/scalar-pushdown-nested.parquet'
 ----
 5
 
+# Single-row V2 string columns encode as DELTA_LENGTH_BYTE_ARRAY, which length pushdown now supports
 query II
 EXPLAIN SELECT strlen(v)
 FROM '{TEST_DIR}/scalar-pushdown-nested.parquet'
 ----
-physical_plan	<REGEX>:.*PROJECTION.*
+physical_plan	<!REGEX>:(?s).*strlen.*
 
 statement ok
 COPY (SELECT {'x': 'a', 'y': 'b'} s, 'hello' v)
@@ -528,3 +529,238 @@ SELECT strlen(s), strlen(filename) > 0
 FROM read_parquet('{TEST_DIR}/virtual_scalar.parquet');
 ----
 5	true
+
+# Byte length pushdown for DELTA_LENGTH_BYTE_ARRAY encoded columns
+
+statement ok
+CREATE TABLE dlba_src AS
+SELECT i AS id, i % 100 AS k, CASE
+    WHEN i % 20 = 1 THEN NULL
+    WHEN i % 50 = 0 THEN ''
+    WHEN i % 97 = 0 THEN 'é漢😀'
+    WHEN i % 991 = 0 THEN repeat('wide payload ', 400) || i::VARCHAR
+    ELSE md5(i::VARCHAR) || repeat('ab', i % 37)
+END AS s
+FROM range(16384) t(i);
+
+statement ok
+COPY dlba_src TO '{TEST_DIR}/scalar-pushdown-dlba.parquet'
+(FORMAT PARQUET, PARQUET_VERSION v2, DICTIONARY_SIZE_LIMIT 0, COMPRESSION uncompressed, ROW_GROUP_SIZE 8192);
+
+query I
+SELECT count(*) FROM parquet_metadata('{TEST_DIR}/scalar-pushdown-dlba.parquet')
+WHERE path_in_schema = 's' AND encodings = 'DELTA_LENGTH_BYTE_ARRAY';
+----
+2
+
+query I
+SELECT strlen('é漢😀');
+----
+9
+
+# strlen(s) is pushed down into the scan (no strlen remains in the plan)
+query II
+EXPLAIN SELECT sum(strlen(s)) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet';
+----
+physical_plan	<!REGEX>:(?s).*strlen.*
+
+# Per-row lengths (including NULLs, empty strings, multi-byte UTF-8 and wide values) match native source
+query I
+SELECT count(*) FROM (
+    (SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet'
+     EXCEPT ALL SELECT id, strlen(s) FROM dlba_src)
+    UNION ALL
+    (SELECT id, strlen(s) FROM dlba_src
+     EXCEPT ALL SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet')
+);
+----
+0
+
+# Sparse filter on another column drives DirectSelect/Select on the byte-length reader
+query I
+SELECT count(*) FROM (
+    (SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE k = 0
+     EXCEPT ALL SELECT id, strlen(s) FROM dlba_src WHERE k = 0)
+    UNION ALL
+    (SELECT id, strlen(s) FROM dlba_src WHERE k = 0
+     EXCEPT ALL SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE k = 0)
+);
+----
+0
+
+# Medium selectivity filter and partial vector tails
+query I
+SELECT count(*) FROM (
+    (SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE k < 37
+     EXCEPT ALL SELECT id, strlen(s) FROM dlba_src WHERE k < 37)
+    UNION ALL
+    (SELECT id, strlen(s) FROM dlba_src WHERE k < 37
+     EXCEPT ALL SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE k < 37)
+);
+----
+0
+
+# Bare column filter in table_filters still blocks pushdown and keeps results correct
+query II
+EXPLAIN SELECT sum(strlen(s)) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE s <> '';
+----
+physical_plan	<REGEX>:(?s).*strlen.*
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE s <> ''
+     EXCEPT ALL SELECT id, strlen(s) FROM dlba_src WHERE s <> '')
+    UNION ALL
+    (SELECT id, strlen(s) FROM dlba_src WHERE s <> ''
+     EXCEPT ALL SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' WHERE s <> '')
+);
+----
+0
+
+# Cross-row-group mixed encoding: row group 0 dictionary-encoded, remaining row groups DLBA
+statement ok
+CREATE TABLE mixed_enc_src AS
+SELECT i AS id, md5(CASE WHEN i < 8192 THEN (i % 50)::VARCHAR ELSE i::VARCHAR END) || repeat('q', i % 25) AS s
+FROM range(32768) t(i);
+
+statement ok
+COPY mixed_enc_src TO '{TEST_DIR}/scalar-pushdown-mixed-enc.parquet'
+(FORMAT PARQUET, PARQUET_VERSION v2, DICTIONARY_SIZE_LIMIT 5000, ROW_GROUP_SIZE 8192, COMPRESSION uncompressed);
+
+query II
+SELECT row_group_id, encodings FROM parquet_metadata('{TEST_DIR}/scalar-pushdown-mixed-enc.parquet')
+WHERE path_in_schema = 's' ORDER BY row_group_id;
+----
+0	RLE_DICTIONARY
+1	DELTA_LENGTH_BYTE_ARRAY
+2	DELTA_LENGTH_BYTE_ARRAY
+3	DELTA_LENGTH_BYTE_ARRAY
+
+query II
+EXPLAIN SELECT sum(strlen(s)) FROM '{TEST_DIR}/scalar-pushdown-mixed-enc.parquet';
+----
+physical_plan	<!REGEX>:(?s).*strlen.*
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-mixed-enc.parquet'
+     EXCEPT ALL SELECT id, strlen(s) FROM mixed_enc_src)
+    UNION ALL
+    (SELECT id, strlen(s) FROM mixed_enc_src
+     EXCEPT ALL SELECT id, strlen(s) FROM '{TEST_DIR}/scalar-pushdown-mixed-enc.parquet')
+);
+----
+0
+
+# BLOB octet_length on DLBA
+statement ok
+CREATE TABLE dlba_blob_src AS
+SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE from_hex(repeat('a5', i % 300) || '00ff') END AS b
+FROM range(8192) t(i);
+
+statement ok
+COPY dlba_blob_src TO '{TEST_DIR}/scalar-pushdown-blob-dlba.parquet'
+(FORMAT PARQUET, PARQUET_VERSION v2, DICTIONARY_SIZE_LIMIT 0, COMPRESSION uncompressed, ROW_GROUP_SIZE 8192);
+
+query II
+EXPLAIN SELECT sum(octet_length(b)) FROM '{TEST_DIR}/scalar-pushdown-blob-dlba.parquet';
+----
+physical_plan	<!REGEX>:(?s).*octet_length.*
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, octet_length(b) FROM '{TEST_DIR}/scalar-pushdown-blob-dlba.parquet'
+     EXCEPT ALL SELECT id, octet_length(b) FROM dlba_blob_src)
+    UNION ALL
+    (SELECT id, octet_length(b) FROM dlba_blob_src
+     EXCEPT ALL SELECT id, octet_length(b) FROM '{TEST_DIR}/scalar-pushdown-blob-dlba.parquet')
+);
+----
+0
+
+# LIMIT/OFFSET with threads=1 exercises Skip/ApplyPendingSkips on DLBA pages
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TEMP TABLE limit_on AS
+SELECT sum(l) AS total_len, sum(l * l) AS sq_len FROM (
+    SELECT strlen(s) AS l FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' LIMIT 900 OFFSET 2500
+) t;
+
+statement ok
+SET disabled_optimizers = 'scalar_fn_pushdown';
+
+statement ok
+CREATE TEMP TABLE limit_off AS
+SELECT sum(l) AS total_len, sum(l * l) AS sq_len FROM (
+    SELECT strlen(s) AS l FROM '{TEST_DIR}/scalar-pushdown-dlba.parquet' LIMIT 900 OFFSET 2500
+) t;
+
+statement ok
+RESET disabled_optimizers;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM limit_on EXCEPT ALL SELECT * FROM limit_off)
+    UNION ALL
+    (SELECT * FROM limit_off EXCEPT ALL SELECT * FROM limit_on)
+);
+----
+0
+
+# utf8_validation modes that alter string bytes must disable byte-length pushdown (returns stored length otherwise)
+statement ok
+SET threads = 4;
+
+statement ok
+COPY (SELECT CASE WHEN i % 10 = 0 THEN from_hex('61C362') ELSE from_hex('61626364') END AS b FROM range(100) t(i))
+TO '{TEST_DIR}/scalar-pushdown-utf8-plain.parquet'
+(FORMAT PARQUET, PARQUET_VERSION v1, DICTIONARY_SIZE_LIMIT 0, COMPRESSION uncompressed);
+
+statement ok
+COPY (SELECT CASE WHEN i % 10 = 0 THEN from_hex('61C362') ELSE from_hex('61626364') END AS b FROM range(100) t(i))
+TO '{TEST_DIR}/scalar-pushdown-utf8-dlba.parquet'
+(FORMAT PARQUET, PARQUET_VERSION v2, DICTIONARY_SIZE_LIMIT 0, COMPRESSION uncompressed);
+
+foreach utf8mode ignore replace
+
+statement ok
+SET disabled_optimizers = 'scalar_fn_pushdown';
+
+statement ok
+CREATE TEMP TABLE utf8_plain_expected_{utf8mode} AS
+SELECT sum(strlen(b)) AS total FROM read_parquet('{TEST_DIR}/scalar-pushdown-utf8-plain.parquet', binary_as_string=true, utf8_validation='{utf8mode}');
+
+statement ok
+CREATE TEMP TABLE utf8_dlba_expected_{utf8mode} AS
+SELECT sum(strlen(b)) AS total FROM read_parquet('{TEST_DIR}/scalar-pushdown-utf8-dlba.parquet', binary_as_string=true, utf8_validation='{utf8mode}');
+
+statement ok
+RESET disabled_optimizers;
+
+query II
+EXPLAIN SELECT sum(strlen(b)) FROM read_parquet('{TEST_DIR}/scalar-pushdown-utf8-plain.parquet', binary_as_string=true, utf8_validation='{utf8mode}');
+----
+physical_plan	<REGEX>:(?s).*strlen.*
+
+query II
+EXPLAIN SELECT sum(strlen(b)) FROM read_parquet('{TEST_DIR}/scalar-pushdown-utf8-dlba.parquet', binary_as_string=true, utf8_validation='{utf8mode}');
+----
+physical_plan	<REGEX>:(?s).*strlen.*
+
+query I
+SELECT (SELECT sum(strlen(b)) FROM read_parquet('{TEST_DIR}/scalar-pushdown-utf8-plain.parquet', binary_as_string=true, utf8_validation='{utf8mode}'))
+     = (SELECT total FROM utf8_plain_expected_{utf8mode});
+----
+true
+
+query I
+SELECT (SELECT sum(strlen(b)) FROM read_parquet('{TEST_DIR}/scalar-pushdown-utf8-dlba.parquet', binary_as_string=true, utf8_validation='{utf8mode}'))
+     = (SELECT total FROM utf8_dlba_expected_{utf8mode});
+----
+true
+
+endloop
+
+

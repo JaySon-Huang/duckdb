@@ -25,11 +25,13 @@ DeltaLengthByteArrayDecoder::DeltaLengthByteArrayDecoder(ColumnReader &reader)
 
 void DeltaLengthByteArrayDecoder::InitializePage() {
 	auto &type = reader.Type();
-	if (type.InternalType() != PhysicalType::VARCHAR) {
+	const bool byte_length_only = reader.ReadsByteLengths();
+	if (!byte_length_only && type.InternalType() != PhysicalType::VARCHAR) {
 		throw std::runtime_error("Delta Length Byte Array encoding is only supported for string/blob data");
 	}
-	// only VARCHAR and BLOB columns are read by a StringColumnReader; a wide DECIMAL shares the physical type
-	decode_to_plain = type.id() != LogicalTypeId::VARCHAR && type.id() != LogicalTypeId::BLOB;
+	// only VARCHAR and BLOB columns are read by a StringColumnReader; a wide DECIMAL shares the physical type.
+	// Byte-length readers read straight from length_buffer and must not re-pack the plain layout.
+	decode_to_plain = !byte_length_only && type.id() != LogicalTypeId::VARCHAR && type.id() != LogicalTypeId::BLOB;
 
 	// read the binary packed lengths
 	auto &block = *reader.block;
@@ -76,6 +78,14 @@ bool IsContinuationByte(uint8_t b) {
 
 void DeltaLengthByteArrayDecoder::Read(shared_ptr<ResizeableBuffer> &block_ref, uint8_t *defines, idx_t read_count,
                                        Vector &result, idx_t result_offset) {
+	if (reader.ReadsByteLengths()) {
+		if (defines) {
+			ReadByteLengths<true, false>(block_ref, defines, read_count, result, result_offset, nullptr, 0);
+		} else {
+			ReadByteLengths<false, false>(block_ref, defines, read_count, result, result_offset, nullptr, 0);
+		}
+		return;
+	}
 	if (decode_to_plain) {
 		reader.Plain(plain_data, defines, read_count, result_offset, result);
 		return;
@@ -89,6 +99,14 @@ void DeltaLengthByteArrayDecoder::Read(shared_ptr<ResizeableBuffer> &block_ref, 
 
 void DeltaLengthByteArrayDecoder::Select(shared_ptr<ResizeableBuffer> &block, uint8_t *defines, idx_t read_count,
                                          Vector &result, const SelectionVector &sel, idx_t approved_tuple_count) {
+	if (reader.ReadsByteLengths()) {
+		if (defines) {
+			ReadByteLengths<true, true>(block, defines, read_count, result, 0, &sel, approved_tuple_count);
+		} else {
+			ReadByteLengths<false, true>(block, defines, read_count, result, 0, &sel, approved_tuple_count);
+		}
+		return;
+	}
 	if (decode_to_plain) {
 		reader.PlainSelect(plain_data, defines, read_count, result, sel, approved_tuple_count);
 		return;
@@ -98,6 +116,72 @@ void DeltaLengthByteArrayDecoder::Select(shared_ptr<ResizeableBuffer> &block, ui
 	} else {
 		ReadInternal<false, true>(block, defines, read_count, result, 0, &sel, approved_tuple_count);
 	}
+}
+
+template <bool HAS_DEFINES, bool SELECTED>
+void DeltaLengthByteArrayDecoder::ReadByteLengths(shared_ptr<ResizeableBuffer> &block_ref, uint8_t *const defines,
+                                                  const idx_t read_count, Vector &result, const idx_t result_offset,
+                                                  optional_ptr<const SelectionVector> sel, idx_t approved_tuple_count) {
+	D_ASSERT(SELECTED == bool(sel));
+	D_ASSERT(!SELECTED || (result_offset == 0 && approved_tuple_count <= read_count));
+	auto &block = *block_ref;
+	ResizeableBuffer::PinGuard pin_guard(length_buffer, reader.reader.buffer_manager);
+	const auto length_data = reinterpret_cast<const uint32_t *>(length_buffer.GetCurrentLoc());
+
+	if constexpr (!HAS_DEFINES && !SELECTED) {
+		if (length_idx + read_count > byte_array_count) {
+			throw IOException(
+			    "DELTA_LENGTH_BYTE_ARRAY - length mismatch between values and byte array lengths (attempted "
+			    "read of %d from %d entries) - corrupt file?",
+			    length_idx + read_count, byte_array_count);
+		}
+		auto result_ptr = FlatVector::GetDataMutable<int64_t>(result);
+		idx_t consumed_bytes = 0;
+		for (idx_t i = 0; i < read_count; i++) {
+			const auto str_len = length_data[length_idx++];
+			result_ptr[result_offset + i] = static_cast<int64_t>(str_len);
+			consumed_bytes += str_len;
+		}
+		block.Inc(consumed_bytes);
+		return;
+	}
+
+	auto result_ptr = FlatVector::GetDataMutable<int64_t>(result);
+	auto &result_mask = FlatVector::ValidityMutable(result);
+	idx_t selection_idx = 0;
+	idx_t consumed_bytes = 0;
+
+	for (idx_t row_idx = 0; row_idx < read_count; row_idx++) {
+		bool selected = true;
+		if constexpr (SELECTED) {
+			while (selection_idx < approved_tuple_count && sel->get_index(selection_idx) < row_idx) {
+				selection_idx++;
+			}
+			selected = selection_idx < approved_tuple_count && sel->get_index(selection_idx) == row_idx;
+		}
+		const auto result_idx = result_offset + row_idx;
+		if constexpr (HAS_DEFINES) {
+			if (defines[result_idx] != reader.MaxDefine()) {
+				result_mask.SetInvalid(result_idx);
+				continue;
+			}
+		}
+		if (length_idx >= byte_array_count) {
+			throw IOException(
+			    "DELTA_LENGTH_BYTE_ARRAY - length mismatch between values and byte array lengths (attempted "
+			    "read of %d from %d entries) - corrupt file?",
+			    length_idx + 1, byte_array_count);
+		}
+		const auto str_len = length_data[length_idx++];
+		consumed_bytes += str_len;
+		if (SELECTED && !selected) {
+			// Keep non-selected slots initialized: the caller applies the selection.
+			result_ptr[result_idx] = 0;
+		} else {
+			result_ptr[result_idx] = static_cast<int64_t>(str_len);
+		}
+	}
+	block.Inc(consumed_bytes);
 }
 
 // Advance over rejected values while initializing their slots in the full-width result vector.

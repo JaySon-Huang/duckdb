@@ -129,6 +129,10 @@ public:
 	const LogicalType &Type() const {
 		return column_schema.type;
 	}
+	//! Whether this reader produces byte lengths instead of the column values (BYTE_LENGTH projection pushdown).
+	virtual bool ReadsByteLengths() const {
+		return false;
+	}
 	const ParquetColumnSchema &Schema() const {
 		return column_schema;
 	}

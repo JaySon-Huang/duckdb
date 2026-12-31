@@ -529,6 +529,10 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
 		return false;
 	}
 	auto &parquet_data = file.bind_data->Cast<ReadSingleParquetFileData>();
+	if (parquet_data.options.RepairsInvalidUTF8()) {
+		// Repairing or removing invalid UTF-8 changes string lengths; byte-length pushdown reads stored lengths.
+		return false;
+	}
 	auto &metadata_reader = parquet_data.GetMetadataReader(context);
 	auto &children = metadata_reader.root_schema->children;
 	if (idx >= children.size() || idx >= bind_data.types.size() || idx >= file.types.size()) {
@@ -538,15 +542,6 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
 	    !bind_data.MatchesPhysicalColumn(idx, Identifier(file.names[idx]), file.types[idx])) {
 		// The pushed expression addresses a physical column, before name mapping and conversion.
 		return false;
-	}
-	const idx_t column_flat_idx = children[idx].column_index;
-	for (const auto &group : metadata_reader.GetFileMetadata()->row_groups) {
-		D_ASSERT(column_flat_idx < group.columns.size());
-		for (const Encoding::type type : group.columns[column_flat_idx].meta_data.encodings) {
-			if (type == duckdb_parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY) {
-				return false;
-			}
-		}
 	}
 
 	const LogicalType type = LogicalType::BIGINT;

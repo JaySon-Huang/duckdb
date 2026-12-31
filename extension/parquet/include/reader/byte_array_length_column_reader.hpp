@@ -33,6 +33,10 @@ public:
 
 	idx_t fixed_width_string_length;
 
+	bool ReadsByteLengths() const override {
+		return true;
+	}
+
 	unique_ptr<BaseStatistics> Stats(idx_t, const duckdb_parquet::ColumnChunkList &) override {
 		return {};
 	}

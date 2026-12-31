@@ -43,6 +43,9 @@ private:
 	template <bool HAS_DEFINES, bool SELECTED>
 	void ReadInternal(shared_ptr<ResizeableBuffer> &block, uint8_t *defines, idx_t read_count, Vector &result,
 	                  idx_t result_offset, optional_ptr<const SelectionVector> sel, idx_t approved_tuple_count);
+	template <bool HAS_DEFINES, bool SELECTED>
+	void ReadByteLengths(shared_ptr<ResizeableBuffer> &block, uint8_t *defines, idx_t read_count, Vector &result,
+	                     idx_t result_offset, optional_ptr<const SelectionVector> sel, idx_t approved_tuple_count);
 	template <bool HAS_DEFINES>
 	void SkipInternal(uint8_t *defines, idx_t skip_count);
 	void DecodeToPlain(ResizeableBuffer &block, idx_t total_string_length);
